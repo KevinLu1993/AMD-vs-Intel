@@ -1,0 +1,395 @@
+---
+title: "CPU Benchmark Analysis: Intel vs AMD Performance"
+author: "Kevin Hung Lu"
+date: "`r Sys.Date()`"
+output:
+  pdf_document:
+    toc: false
+    number_sections: true
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE, warning = FALSE, message = FALSE)
+```
+
+# Introduction and Problem Definition
+
+Many consumers and business professionals face a complex decision when they are trying to decide what CPU is best for them. Two of the biggest names that come to mind are Intel and AMD. Both are of great quality and are used around the world. Which CPU delivers better performance under certain conditions? This is something that can be analyzed by data.
+
+In this dataset, we have CPUs sourced from Kaggle (originally from PassMark). Some questions that can be analyzed from it include:
+1. Which manufacturer delivers higher average single-core and multi-core benchmark scores?
+2. How strongly does core count predict multi-core performance?
+3. How does turbo clock speed relate to single-core performance, and does it differ between manufacturers?
+4. Does Intel's higher core count advantage hold across both Desktop and Laptop CPU types?
+
+We can apply exploratory analysis, data visualization, and linear regression to get clear answers to these questions.
+
+# Data Loading and Initial Inspection
+
+```{r load-data}
+data <- read.csv("CPU.csv")
+
+str(data)
+```
+
+The `str()` function shows that we have 215 observations and 9 variables. Manufacturer and type are stored
+as character strings, while scores, cores, threads, and clock speeds are stored as numeric/integer types,
+which is appropriate for our analysis.
+
+# Dataset Description
+
+This dataset was obtained from Kaggle:
+[CPU Benchmarks AMD vs Intel](https://www.kaggle.com/datasets/alanjo/cpu-benchmarks?select=CPU_r23_v2.csv)
+
+It contains **215 CPU records** with the following 9 variables (note: server-grade CPUs are categorized as Desktop in this dataset):
+
+```{r variable-table}
+var_info <- data.frame(
+  Variable    = names(data),
+  Type        = sapply(data, class),
+  Description = c(
+    "CPU brand: AMD or Intel",
+    "Model name of the CPU",
+    "PassMark single-core benchmark score",
+    "PassMark multi-core benchmark score",
+    "Number of physical cores",
+    "Number of logical threads",
+    "Base clock speed in GHz",
+    "Maximum turbo/boost clock speed in GHz",
+    "CPU category: Desktop or Laptop (server-grade CPUs are categorized as Desktop)"
+  )
+)
+
+knitr::kable(var_info, row.names = FALSE,
+             caption = "Dataset Variables and Descriptions")
+```
+
+PassMark benchmark scores are standardized performance measurements widely used in the industry.
+A higher score indicates better performance. Single-core scores reflect tasks like web browsing and
+office applications, while multi-core scores reflect heavily parallelized workloads like video rendering.
+
+```{r initial-look}
+head(data, 5)
+```
+
+The first few rows show high-end AMD Threadripper and Epyc processors with very high multi-core scores,
+which makes sense given their high core counts (64 cores). This suggests the dataset includes both
+consumer and enterprise-grade CPUs.
+
+# Data Cleaning and Preparation
+
+## Checking for Missing Values
+
+```{r missing-values}
+colSums(is.na(data))
+```
+
+The output confirms there are no missing values across any column, so no rows need to be removed and we can proceed directly to cleaning.
+
+## Checking Manufacturer and Type Values
+
+```{r unique-values}
+unique(data$manufacturer)
+unique(data$type)
+```
+
+We verify that the categorical variables contain only expected values. The dataset includes entries
+beyond just Intel and AMD, so we filter to only those two manufacturers to keep the comparison focused.
+
+```{r filter-manufacturers}
+library(dplyr)
+
+rows_before <- nrow(data)
+data <- data %>% filter(manufacturer %in% c("AMD", "Intel"))
+cat("Rows before filtering:", rows_before, "\n")
+cat("Rows after filtering to AMD and Intel only:", nrow(data), "\n")
+cat("Removed", rows_before - nrow(data), "non-Intel/AMD rows (Apple)\n")
+```
+
+Filtering to AMD and Intel removes 4 Apple entries from the dataset, ensuring
+our visualizations and models reflect a direct head-to-head comparison between the two main x86 CPU vendors.
+
+## Removing Server and Workstation CPUs
+
+```{r filter-server}
+server_pattern <- "Threadripper|Epyc|Xeon"
+server_cpus <- data %>% filter(grepl(server_pattern, cpuName, ignore.case = TRUE))
+cat("Server/workstation CPUs found:\n")
+cat(paste(" -", server_cpus$cpuName, "(", server_cpus$cores, "cores )"), sep = "\n")
+
+rows_before_server <- nrow(data)
+data <- data %>% filter(!grepl(server_pattern, cpuName, ignore.case = TRUE))
+cat("\nRows before removing server CPUs:", rows_before_server, "\n")
+cat("Rows after removing server CPUs:", nrow(data), "\n")
+cat("Removed", rows_before_server - nrow(data), "server/workstation CPUs\n")
+```
+
+The dataset includes server and workstation-class processors such as AMD's Threadripper, Epyc,
+and Intel's Xeon lines. These CPUs target fundamentally different use cases (data centers,
+professional workstations) and have core counts far beyond consumer chips. Including them would
+unfairly skew AMD's averages upward since the dataset contains several high-core-count AMD
+server CPUs but does not include Intel's comparable Xeon lineup (which can exceed 100 cores).
+To ensure a fair comparison, we remove all server and workstation CPUs and focus on consumer-grade
+processors (Ryzen and Core series).
+
+## Converting Character Columns to Factors
+
+```{r to-factors}
+data$manufacturer <- as.factor(data$manufacturer)
+data$type <- as.factor(data$type)
+
+str(data[, c("manufacturer", "type")])
+```
+
+Converting character columns to factors allows R to treat them as categorical variables, which
+is necessary for grouped analysis, boxplots, and regression with categorical predictors.
+
+# Exploratory Data Analysis
+
+## Summary Statistics
+
+```{r summary-stats}
+summary(data[, c("singleScore", "multiScore", "cores", "threads", "baseClock", "turboClock")])
+```
+
+With server CPUs removed, the summary statistics now reflect the consumer segment. The multi-core
+score range is narrower and the maximum core count is lower, giving us a more representative view
+of the CPUs that most buyers are actually choosing between.
+
+## Manufacturer Distribution
+
+```{r manufacturer-count}
+table(data$manufacturer)
+```
+
+```{r type-count}
+table(data$type)
+```
+
+We examine how the filtered dataset is distributed across manufacturers and CPU types. Both
+manufacturers have sufficient representation for meaningful comparisons. We keep any remaining
+imbalance in mind when interpreting averages.
+
+## Average Scores by Manufacturer
+
+```{r avg-by-manufacturer}
+data %>%
+  group_by(manufacturer) %>%
+  summarise(
+    count         = n(),
+    avg_single    = round(mean(singleScore), 1),
+    avg_multi     = round(mean(multiScore), 1),
+    avg_cores     = round(mean(cores), 1),
+    avg_turbo     = round(mean(turboClock), 2)
+  )
+```
+
+This grouped summary gives us a high-level view of how Intel and AMD compare on average across
+key metrics in the consumer segment. With server CPUs removed, the average core counts between
+manufacturers are much closer, making the multi-core comparison more balanced.
+
+## Average Scores by CPU Type
+
+```{r avg-by-type}
+data %>%
+  group_by(type) %>%
+  summarise(
+    count      = n(),
+    avg_single = round(mean(singleScore), 1),
+    avg_multi  = round(mean(multiScore), 1),
+    avg_cores  = round(mean(cores), 1)
+  )
+```
+
+Breaking down performance by CPU type reveals how form factor and intended use case affect benchmark
+results. Desktop CPUs generally have higher core counts and clock speeds, while laptops are optimized
+for power efficiency which typically results in lower overall benchmark scores.
+
+# Data Visualization
+
+```{r load-ggplot}
+library(ggplot2)
+```
+
+## Plot 1: Average Single-Core Score by Manufacturer
+We want to compare average single-core benchmark scores between Intel and AMD to see which manufacturer delivers better single-threaded performance for everyday tasks.
+
+```{r plot1-avg-single, fig.width=7, fig.height=5}
+avg_single <- data %>%
+  group_by(manufacturer) %>%
+  summarise(avg_single = mean(singleScore))
+
+ggplot(avg_single, aes(x = manufacturer, y = avg_single, fill = manufacturer)) +
+  geom_bar(stat = "identity", width = 0.5) +
+  scale_fill_manual(values = c("AMD" = "red", "Intel" = "blue")) +
+  labs(
+    title    = "Average Single-Core Score by Manufacturer",
+    subtitle = "Consumer CPUs only (server/workstation CPUs excluded)",
+    x        = "Manufacturer",
+    y        = "Average Single-Core Score (PassMark)",
+    fill     = "Manufacturer"
+  ) +
+  theme_minimal(base_size = 13) +
+  theme(legend.position = "none")
+```
+
+**Interpretation:** This bar chart compares the average single-core benchmark scores between Intel
+and AMD consumer CPUs. Single-core performance is important for tasks like web browsing, office
+applications, and other everyday workloads that do not heavily parallelize across cores. With server
+CPUs excluded, this comparison reflects the processors most consumers are actually choosing between.
+
+## Plot 2: Multi-Core Score vs. Core Count by Manufacturer
+We want to examine how strongly core count relates to multi-core performance for each manufacturer, and whether one brand scales better with additional cores.
+
+```{r plot2-scatter-multi, fig.width=8, fig.height=5}
+ggplot(data, aes(x = cores, y = multiScore, color = manufacturer)) +
+  geom_point(alpha = 0.6, size = 2.5) +
+  geom_smooth(method = "lm", se = TRUE, linetype = "dashed") +
+  scale_color_manual(values = c("AMD" = "red", "Intel" = "blue")) +
+  labs(
+    title    = "Multi-Core Score vs. Core Count by Manufacturer",
+    subtitle = "Consumer CPUs only (server/workstation CPUs excluded)",
+    x        = "Number of Cores",
+    y        = "Multi-Core Score (PassMark)",
+    color    = "Manufacturer"
+  ) +
+  theme_minimal(base_size = 13)
+```
+
+**Interpretation:** This scatter plot examines the relationship between core count and multi-core
+benchmark score for consumer CPUs only. With server and workstation processors removed, both Intel
+and AMD compete across a comparable core count range, making the trend lines a fair side-by-side
+comparison. Both manufacturers show a clear positive relationship between core count and multi-core
+score, with the dashed trend lines showing the rate at which additional cores improve performance
+for each brand.
+
+## Plot 3: Average Multi-Core Score by CPU Type and Manufacturer
+We want to check whether Intel's multi-core advantage holds across both Desktop and Laptop categories, or if the results differ by form factor.
+
+```{r plot3-avg-multi, fig.width=8, fig.height=5}
+avg_multi <- data %>%
+  group_by(type, manufacturer) %>%
+  summarise(avg_multi = mean(multiScore), .groups = "drop")
+
+ggplot(avg_multi, aes(x = type, y = avg_multi, fill = manufacturer)) +
+  geom_bar(stat = "identity", position = position_dodge(0.8), width = 0.7) +
+  scale_fill_manual(values = c("AMD" = "red", "Intel" = "blue")) +
+  labs(
+    title    = "Average Multi-Core Score by CPU Type and Manufacturer",
+    subtitle = "Consumer CPUs only (server/workstation CPUs excluded)",
+    x        = "CPU Type",
+    y        = "Average Multi-Core Score (PassMark)",
+    fill     = "Manufacturer"
+  ) +
+  theme_minimal(base_size = 13)
+```
+
+**Interpretation:** This bar chart compares average multi-core scores across Desktop and Laptop categories for consumer CPUs only. Intel leads AMD in the Desktop category, while AMD holds a slight edge in the Laptop category. This suggests that AMD's consumer laptop chips are particularly competitive in multi-threaded workloads relative to Intel's laptop offerings.
+
+## Plot 4: Turbo Clock Speed vs. Single-Core Score
+We want to test whether turbo clock speed is a reliable predictor of single-core performance, and whether the relationship differs between Intel and AMD.
+
+```{r plot4-turbo-single, fig.width=8, fig.height=5}
+ggplot(data, aes(x = turboClock, y = singleScore, color = manufacturer)) +
+  geom_point(alpha = 0.6, size = 2.5) +
+  geom_smooth(method = "lm", se = TRUE, linetype = "dashed") +
+  scale_color_manual(values = c("AMD" = "red", "Intel" = "blue")) +
+  labs(
+    title    = "Turbo Clock Speed vs. Single-Core Score",
+    subtitle = "Does a higher boost clock predict better single-threaded performance?",
+    x        = "Turbo Clock Speed (GHz)",
+    y        = "Single-Core Score (PassMark)",
+    color    = "Manufacturer"
+  ) +
+  theme_minimal(base_size = 13)
+```
+
+**Interpretation:** Single-core performance is largely driven by how fast each core can execute
+instructions, which is directly tied to clock speed. This scatter plot tests whether turbo clock
+speed is a reliable predictor of single-core benchmark scores. A strong positive trend would
+confirm that GHz is a meaningful spec to compare, though clock speed alone does not fully explain
+performance since CPU architecture and manufacturing process also play important roles.
+
+# Statistical Analysis: Linear Regression
+
+## Model 1: Predicting Multi-Core Score from Core Count
+
+```{r regression-multi}
+model_multi <- lm(multiScore ~ cores, data = data)
+summary(model_multi)
+```
+
+The results show that core count is a highly significant predictor of multi-core score among
+consumer CPUs. Each additional core is associated with a significant increase in multi-core
+benchmark points, confirming core count as the dominant factor in multi-core performance even
+within the consumer segment.
+
+### Residual Diagnostics for Model 1
+
+```{r residual-diagnostics, fig.width=8, fig.height=4}
+par(mfrow = c(1, 2))
+plot(model_multi, which = 1, main = "Residuals vs Fitted")
+plot(model_multi, which = 2, main = "Normal Q-Q")
+```
+
+The residual plots help us evaluate whether the linear regression assumptions hold. The Residuals
+vs Fitted plot checks for constant variance and linearity, while the Q-Q plot assesses whether
+residuals are approximately normally distributed. With server CPUs removed, the model should fit
+more consistently since we no longer have extreme high-core-count outliers pulling the regression.
+
+## Model 2: Predicting Single-Core Score from Turbo Clock and Manufacturer
+
+```{r regression-single}
+model_single <- lm(singleScore ~ turboClock + manufacturer, data = data)
+summary(model_single)
+```
+
+Turbo clock speed is a significant predictor of single-core score, with each additional GHz
+associated with a substantial increase in benchmark points. This confirms that clock speed is
+a meaningful spec for comparing single-core performance. The manufacturer coefficient indicates
+whether Intel or AMD extracts more performance per GHz when clock speed is held constant. The
+R-squared value tells us how much of single-core performance is explained by clock speed and
+brand together, with the remaining variance attributable to other factors like CPU architecture
+generation and cache size.
+
+# Conclusions and Key Findings
+
+Based on the exploratory data analysis, visualizations, and linear regression models performed
+on consumer-grade CPUs only (excluding Threadripper, Epyc, and Xeon server/workstation
+processors), we can draw the following conclusions:
+
+**1. Single-Core Performance:**
+Plot 1 and Model 2 both address single-core performance differences between Intel and AMD in
+the consumer segment. Intel's higher turbo clock speeds are a key contributor to its single-core
+advantage, with each additional GHz adding a significant number of benchmark points. This makes
+Intel a strong choice for workloads that rely on fast single-threaded execution such as web
+browsing and office applications.
+
+**2. Multi-Core Performance and Core Count:**
+Model 1 confirms that core count is an extremely strong predictor of multi-core scores in the
+consumer segment. Each additional core adds a significant number of benchmark points. With
+server CPUs removed, the comparison between AMD and Intel is much more balanced since both
+manufacturers compete across a similar core count range.
+
+**3. Multi-Core Advantage by CPU Type:**
+Plot 3 shows that Intel leads AMD in average multi-core scores for Desktop consumer CPUs, while AMD holds a slight advantage in the Laptop category. This split suggests each manufacturer has strengths in different form factors within the consumer segment.
+
+**4. Clock Speed and Single-Core Performance:**
+Plot 4 confirms the intuitive relationship between turbo clock speed and single-core benchmark
+scores. However, the scatter around the trend lines suggests that clock speed alone does not
+fully explain performance. CPU architecture and manufacturing process also play important roles.
+
+**Overall Takeaway:**
+This analysis demonstrates that choosing between Intel and AMD depends on the use case. By
+focusing on consumer-grade CPUs, we ensure the comparison reflects what most buyers actually
+face. Neither manufacturer dominates across all categories, which reflects the highly competitive
+state of the consumer CPU market. It is worth noting that this dataset does not include the
+full server lineups from either manufacturer (AMD's Epyc can exceed 90 cores and Intel's Xeon
+can exceed 100 cores), so server and enterprise comparisons would require a separate analysis.
+
+# References
+
+- Dataset: [CPU Benchmarks AMD vs Intel](https://www.kaggle.com/datasets/alanjo/cpu-benchmarks?select=CPU_r23_v2.csv)
+- PassMark Software: [https://www.cpubenchmark.net](https://www.cpubenchmark.net)
+- R Core Team (2024). R: A language and environment for statistical computing.
+- Wickham, H. (2016). ggplot2: Elegant Graphics for Data Analysis. Springer-Verlag New York.
